@@ -293,6 +293,81 @@ def additions_satisfied_upstream(root, old_base, old, new_base):
                     ambiguous[path].update(lines[:max(overlaps)])
     return satisfied, credited, credited_order, ambiguous
 
+def deleted_line_positions(root, base, tip):
+    deleted = collections.defaultdict(dict)
+    newline_only = collections.defaultdict(set)
+    old_path, new_path = None, None
+    offset = 0
+    hunk = None
+    diff = git(root, "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+               "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+               base, tip, "--", raw=True)
+    lines = diff.decode("utf-8", "surrogateescape").split("\n")
+
+    def finish_hunk():
+        nonlocal offset, hunk
+        if hunk is None:
+            return
+        old_start, old_count = hunk["old_start"], hunk["old_count"]
+        new_start, new_count = hunk["new_start"], hunk["new_count"]
+        removed, added = hunk["deleted"], hunk["added"]
+        if (old_count == new_count == 1 and len(removed) == len(added) == 1
+                and new_start == old_start + hunk["offset"]
+                and removed[0][1] == added[0][1].partition("\n")[0]):
+            newline_only[old_path].add(removed[0][0])
+        if old_count == 0:
+            offset = new_start + new_count - (old_start + 1)
+        elif new_count == 0:
+            offset = new_start + 1 - (old_start + old_count)
+        else:
+            offset = new_start + new_count - (old_start + old_count)
+        hunk = None
+
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            finish_hunk()
+            old_path, new_path = None, None
+            offset = 0
+        elif hunk is None and line.startswith("--- "):
+            old_path = patch_path(line, "a/")
+        elif hunk is None and line.startswith("+++ "):
+            new_path = patch_path(line, "b/")
+        elif line.startswith("@@"):
+            finish_hunk()
+            old_token, new_token = line.split()[1:3]
+            old_start, old_separator, old_count = old_token[1:].partition(",")
+            new_start, new_separator, new_count = new_token[1:].partition(",")
+            hunk = {
+                "old_start": int(old_start),
+                "old_count": int(old_count) if old_separator else 1,
+                "new_start": int(new_start),
+                "new_count": int(new_count) if new_separator else 1,
+                "old_line": int(old_start),
+                "new_line": int(new_start),
+                "offset": offset,
+                "deleted": [],
+                "added": [],
+            }
+        elif hunk is not None and line.startswith("-") and old_path is not None:
+            text = line[1:]
+            deleted[old_path][hunk["old_line"]] = text
+            hunk["deleted"].append((hunk["old_line"], text))
+            hunk["old_line"] += 1
+        elif hunk is not None and line.startswith("+") and new_path is not None:
+            text = line[1:]
+            if lines[index + 1:index + 2] == [NO_NEWLINE]:
+                text += "\n" + NO_NEWLINE
+            hunk["added"].append((hunk["new_line"], text))
+            hunk["new_line"] += 1
+        elif hunk is not None and line.startswith(" "):
+            hunk["old_line"] += 1
+            hunk["new_line"] += 1
+    finish_hunk()
+    return deleted, newline_only
+
+
+
 def differences(old, new, deleted=False):
     problems = []
     for path in sorted(set(old) | set(new)):
@@ -304,10 +379,6 @@ def differences(old, new, deleted=False):
             description = "a line is deleted that the branch did not delete" if deleted else "a line is added that the branch did not add"
             problems.append(f"{path}: {description} ({count}x): {shown(text)}")
     return problems
-
-
-def text_only(lines):
-    return collections.Counter(text.partition("\n")[0] for text in lines.elements())
 
 
 def shown(text):
@@ -415,7 +486,6 @@ def verify(root, old, new, onto):
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
     old_added, old_deleted = changed_lines(root, old_base, old)
     new_added, new_deleted = changed_lines(root, new_base, new)
-    upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_added or old_deleted else ({}, {})
     satisfied_added, credited_upstream, credited_order, ambiguous_added = additions_satisfied_upstream(root, old_base, old, new_base) if old_added else ({}, {}, {}, {})
     expected_added = {
         path: lines - satisfied_added.get(path, collections.Counter())
@@ -432,10 +502,17 @@ def verify(root, old, new, onto):
         for path, line_numbers in credited_upstream.items():
             for line_number in sorted(line_numbers & removed_upstream.get(path, set())):
                 problems.append(f"{path}: an upstream-added line credited for a branch addition was removed at line {line_number}")
-    expected_deleted = {
-        path: lines - (upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter())))
-        for path, lines in old_deleted.items()
-    }
+    branch_deleted_positions, _ = deleted_line_positions(root, old_base, old) if old_deleted else ({}, {})
+    upstream_deleted_positions, upstream_newline_only = (
+        deleted_line_positions(root, old_base, new_base) if old_deleted else ({}, {})
+    )
+    expected_deleted = collections.defaultdict(collections.Counter)
+    for path, positions in branch_deleted_positions.items():
+        upstream_positions = upstream_deleted_positions.get(path, {})
+        newline_only_positions = upstream_newline_only.get(path, set())
+        for line_number, text in positions.items():
+            if line_number not in upstream_positions or line_number in newline_only_positions:
+                expected_deleted[path][text] += 1
     problems += differences(expected_deleted, new_deleted, deleted=True)
     problems += mode_differences(root, old_base, old, new_base, new)
     problems += binary_differences(root, old_base, old, new_base, new)

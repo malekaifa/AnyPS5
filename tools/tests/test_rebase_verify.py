@@ -930,6 +930,34 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", "fix(tools): drop the last line")
         self.assertEqual(self.verify(), ["n.txt: a deleted line is missing (1x): last"])
 
+    def check_deletion_after_upstream_line_shift(self, base, branch, upstream, rebased):
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add shifted newline fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", branch)
+        self.git("commit", "-q", "-am", "fix(tools): delete the final line")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): shift lines and add final newline")
+        self.git("checkout", "-q", "-B", "new", "main")
+        self.write("f.txt", rebased)
+        self.git("commit", "-q", "-am", "fix(tools): delete the final line")
+        self.assertEqual(self.verify(), [])
+        self.git("reset", "-q", "--hard", "main")
+        self.git("commit", "-q", "--allow-empty", "-m", "fix(tools): delete the final line")
+        self.assertEqual(self.verify(), ["f.txt: a deleted line is missing (1x): last"])
+
+    def test_newline_only_upstream_change_tracks_line_shifts(self):
+        self.check_deletion_after_upstream_line_shift(
+            "first\nkeep\nlast", "first\nkeep\n",
+            "prefix\nfirst\nkeep\nlast\n", "prefix\nfirst\nkeep\n")
+        self.check_deletion_after_upstream_line_shift(
+            "prefix\nfirst\nkeep\nlast", "prefix\nfirst\nkeep\n",
+            "first\nkeep\nlast\n", "first\nkeep\n")
+
     def test_a_deletion_is_checked_after_main_adds_the_final_newline(self):
         self.check_deletion_across_upstream_newline_change(b"keep\nlast", b"keep\nlast\n")
 
@@ -961,6 +989,35 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", "main")
         self.git("commit", "-q", "--allow-empty", "-m", "fix(tools): remove a line")
         self.assertEqual(self.verify(), [])
+
+    def prepare_duplicate_deletion_occurrence_rebase(self, preserve_branch_deletion):
+        base = "a\np\nb\nq\nc\np\nd\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add duplicate deletion fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nb\nX\nc\np\nd\n")
+        self.git("commit", "-q", "-am", "fix(tools): delete first p and replace q")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\np\nb\nX\nc\nd\n")
+        self.git("commit", "-q", "-am", "docs(tools): replace q and delete second p")
+        resolved = ("a\nb\nX\nc\nd\n" if preserve_branch_deletion
+                    else "a\np\nb\nX\nc\nd\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "fix(tools): delete first p and replace q")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_upstream_deleting_other_duplicate_does_not_satisfy_branch_deletion(self):
+        self.prepare_duplicate_deletion_occurrence_rebase(True)
+        self.assertEqual(self.verify(), [])
+
+    def test_branch_deletion_cannot_be_dropped_when_upstream_deletes_other_duplicate(self):
+        self.prepare_duplicate_deletion_occurrence_rebase(False)
+        problems = self.verify()
+        self.assertTrue(any("a deleted line is missing" in problem and "p" in problem
+                            for problem in problems), problems)
 
     def test_an_author_that_changed_is_reported(self):
         self.git("commit", "-q", "--amend", "--no-edit", "--author=Someone Else <other@example.com>", "-a")
